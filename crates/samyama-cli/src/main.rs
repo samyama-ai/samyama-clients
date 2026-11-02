@@ -1,0 +1,650 @@
+//! Samyama CLI — command-line interface for the Samyama Graph Database
+//!
+//! Uses the samyama-sdk RemoteClient to connect to a running server.
+
+use crate::snapshot_keys::run_snapshot_keys;
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
+use comfy_table::{Table, ContentArrangement};
+use samyama_sdk::{RemoteClient, SamyamaClient};
+
+mod doctor;
+mod snapshot_keys;
+
+#[derive(Parser)]
+#[command(name = "samyama", version, about = "Samyama Graph Database CLI")]
+struct Cli {
+    /// Server HTTP URL
+    #[arg(long, default_value = "http://localhost:8080", global = true, env = "SAMYAMA_URL")]
+    url: String,
+
+    /// Output format
+    #[arg(long, default_value = "table", global = true)]
+    format: OutputFormat,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Clone, clap::ValueEnum)]
+enum OutputFormat {
+    Table,
+    Json,
+    Csv,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Execute a Cypher query
+    Query {
+        /// The Cypher query string
+        cypher: String,
+
+        /// Graph name
+        #[arg(long, default_value = "default")]
+        graph: String,
+
+        /// Use read-only mode
+        #[arg(long)]
+        readonly: bool,
+    },
+    /// Translate a natural-language question into Cypher (NLQ)
+    ///
+    /// Prints the generated query. With `--execute` it is then run read-only
+    /// and the results printed too. The server picks the LLM provider
+    /// (`NLQ_PROVIDER`) and refuses any generated query that writes.
+    Nlq {
+        /// The question, in plain language
+        question: String,
+
+        /// Run the generated Cypher (read-only) and print its results
+        #[arg(long)]
+        execute: bool,
+
+        /// Graph name, used with --execute
+        #[arg(long, default_value = "default")]
+        graph: String,
+    },
+    /// Get server status
+    Status,
+    /// Ping the server
+    Ping,
+    /// Start an interactive REPL
+    Shell {
+        /// Graph/tenant name
+        #[arg(long, default_value = "default")]
+        graph: String,
+    },
+    /// Check environment, server, memory and permissions (DX-09)
+    Doctor {
+        /// Data directory to test for writability
+        #[arg(long, default_value = "./samyama_data", env = "SAMYAMA_DATA")]
+        data_dir: std::path::PathBuf,
+    },
+    /// Print a shell completion script to stdout
+    ///
+    /// Install with e.g. `samyama-cli completions bash > \
+    /// /etc/bash_completion.d/samyama-cli`.
+    Completions {
+        /// Shell to generate for
+        shell: Shell,
+    },
+    /// Inspect snapshots without importing them into a graph store
+    Snapshot {
+        #[command(subcommand)]
+        command: SnapshotCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotCommands {
+    /// Analyze dedup keys across snapshots before a federation load
+    Keys {
+        /// Snapshot files, processed in this order when predicting merges
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<std::path::PathBuf>,
+
+        /// Restrict the report to this node label
+        #[arg(long)]
+        label: Option<String>,
+
+        /// Emit a machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let json_errors = matches!(&cli.format, OutputFormat::Json)
+        || matches!(
+            &cli.command,
+            Commands::Snapshot {
+                command: SnapshotCommands::Keys { json: true, .. }
+            }
+        );
+    let client = RemoteClient::new(&cli.url);
+
+    let result = match cli.command {
+        Commands::Query { cypher, graph, readonly } => {
+            run_query(&client, &graph, &cypher, readonly, &cli.format).await
+        }
+        Commands::Nlq { question, execute, graph } => {
+            run_nlq(&client, &graph, &question, execute, &cli.format).await
+        }
+        Commands::Status => run_status(&client, &cli.format).await,
+        Commands::Ping => run_ping(&client, &cli.format).await,
+        Commands::Shell { graph } => run_shell(&client, &graph, &cli.format).await,
+        Commands::Doctor { data_dir } => {
+            // `doctor` reports its findings and exits on its own code: an
+            // unreachable server is a finding, not a CLI error, and routing it
+            // through the error path below would print it twice and lose the
+            // checks that did run.
+            let code = run_doctor(&client, &cli.url, &data_dir, &cli.format).await;
+            std::process::exit(code);
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            // `CARGO_BIN_NAME`, not `cmd.get_name()`. The clap command is named
+            // "samyama" while the installed binary is `samyama-cli`, so
+            // generating for the command name emits `complete ... samyama` --
+            // a completion script that binds to a name the user does not type
+            // and therefore never fires. It looks shipped and does nothing,
+            // which is worse than not shipping it.
+            let name = option_env!("CARGO_BIN_NAME").unwrap_or("samyama-cli");
+            clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
+            Ok(())
+        }
+        Commands::Snapshot { command } => match command {
+            SnapshotCommands::Keys { files, label, json } => {
+                run_snapshot_keys(
+                    &files,
+                    label.as_deref(),
+                    json || matches!(&cli.format, OutputFormat::Json),
+                )
+            }
+        },
+    };
+
+    if let Err(e) = result {
+        // API-14 asks for `--json` output *everywhere*. An error printed as
+        // prose while the caller asked for JSON is the case that breaks a
+        // script, because the failure is exactly when it is parsing output.
+        if json_errors {
+            let body = serde_json::json!({"error": e.to_string()});
+            eprintln!("{}", serde_json::to_string_pretty(&body)
+                .unwrap_or_else(|_| format!("{{\"error\": \"{e}\"}}")));
+        } else {
+            eprintln!("Error: {}", e);
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run_query(
+    client: &RemoteClient,
+    graph: &str,
+    cypher: &str,
+    readonly: bool,
+    format: &OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = if readonly {
+        client.query_readonly(graph, cypher).await?
+    } else {
+        client.query(graph, cypher).await?
+    };
+
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        OutputFormat::Csv => {
+            if !result.columns.is_empty() {
+                println!("{}", result.columns.join(","));
+                for row in &result.records {
+                    let cells: Vec<String> = row.iter().map(|v| format_csv_value(v)).collect();
+                    println!("{}", cells.join(","));
+                }
+            }
+        }
+        OutputFormat::Table => {
+            if result.columns.is_empty() {
+                println!("(no results)");
+                return Ok(());
+            }
+
+            let mut table = Table::new();
+            table.set_content_arrangement(ContentArrangement::Dynamic);
+            table.set_header(&result.columns);
+
+            for row in &result.records {
+                let cells: Vec<String> = row.iter().map(|v| format_table_value(v)).collect();
+                table.add_row(cells);
+            }
+
+            println!("{}", table);
+            println!("{} row(s)", result.records.len());
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_nlq(
+    client: &RemoteClient,
+    graph: &str,
+    question: &str,
+    execute: bool,
+    format: &OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cypher = client.nlq(question).await?;
+
+    match format {
+        // One JSON document, not the Cypher followed by a second document for
+        // the results: a script parsing stdout gets exactly one value.
+        OutputFormat::Json => {
+            let mut out = serde_json::json!({ "question": question, "cypher": cypher });
+            if execute {
+                let result = client.query_readonly(graph, &cypher).await?;
+                out["result"] = serde_json::to_value(&result)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        _ => {
+            if execute {
+                // The query goes to stderr so that the results on stdout stay
+                // valid CSV (or a clean table) for whatever reads them.
+                eprintln!("Cypher: {}", cypher);
+                run_query(client, graph, &cypher, true, format).await?;
+            } else {
+                println!("{}", cypher);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_status(
+    client: &RemoteClient,
+    format: &OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = client.status().await?;
+
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        _ => {
+            println!("Status:  {}", status.status);
+            println!("Version: {}", status.version);
+            println!("Nodes:   {}", status.storage.nodes);
+            println!("Edges:   {}", status.storage.edges);
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_ping(
+    client: &RemoteClient,
+    format: &OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = client.ping().await?;
+    // `ping` used to print its reply as bare text whatever `--format` said,
+    // so `--format json` produced output no JSON parser could read. It was the
+    // only subcommand that ignored the flag.
+    match format {
+        OutputFormat::Json => println!("{}",
+            serde_json::to_string_pretty(&serde_json::json!({"ping": result}))?),
+        _ => println!("{}", result),
+    }
+    Ok(())
+}
+
+/// Words the shell can complete: the Cypher a beginner reaches for first, and the
+/// shell's own commands. Schema-aware completion — labels, relationship types and
+/// property keys from the connected graph — needs a round trip and is deliberately not
+/// here yet; this is the half that works offline and on an empty graph.
+const COMPLETIONS: &[&str] = &[
+    ":help", ":status", ":ping", ":quit", ":exit",
+    "MATCH", "OPTIONAL MATCH", "WHERE", "RETURN", "CREATE", "MERGE", "DELETE",
+    "DETACH DELETE", "SET", "REMOVE", "WITH", "UNWIND", "ORDER BY", "SKIP", "LIMIT",
+    "UNION", "CALL", "YIELD", "FOREACH", "EXPLAIN", "PROFILE",
+    "count(", "collect(", "avg(", "sum(", "min(", "max(", "DISTINCT",
+];
+
+/// Completion and hinting for the shell. `rustyline` wants one type that implements
+/// the whole family, so the derive brings in the traits this does not customise.
+#[derive(rustyline::Helper, rustyline::Hinter, rustyline::Validator, rustyline::Highlighter)]
+struct ShellHelper;
+
+impl rustyline::completion::Completer for ShellHelper {
+    type Candidate = String;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &rustyline::Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<String>)> {
+        // Complete the word under the cursor, not the whole line: `MATCH (n) RET<tab>`
+        // should offer RETURN without discarding what precedes it.
+        let start = line[..pos].rfind(|c: char| c.is_whitespace() || c == '(')
+            .map(|i| i + 1).unwrap_or(0);
+        let word = &line[start..pos];
+        if word.is_empty() {
+            return Ok((start, Vec::new()));
+        }
+        let upper = word.to_uppercase();
+        let hits = COMPLETIONS.iter()
+            .filter(|c| c.to_uppercase().starts_with(&upper))
+            .map(|c| c.to_string())
+            .collect();
+        Ok((start, hits))
+    }
+}
+
+/// Where history lives. `~/.samyama_history`, as #1058 asked; falls back to the
+/// working directory when there is no home, rather than losing history silently.
+fn history_path() -> std::path::PathBuf {
+    dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".samyama_history")
+}
+
+async fn run_shell(
+    client: &RemoteClient,
+    graph: &str,
+    format: &OutputFormat,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("Samyama Interactive Shell (graph: {})", graph);
+    println!("Type Cypher queries, or :help for commands. :quit to exit.");
+    println!("History is kept in {}; Tab completes.\n", history_path().display());
+
+    // The editor owns the terminal, so a non-tty (a pipe, a test, CI) has to keep
+    // working: rustyline returns an error at construction there, and the loop falls
+    // back to plain reads rather than refusing to run.
+    let config = rustyline::Config::builder()
+        .history_ignore_space(true)
+        .max_history_size(10_000)?
+        .completion_type(rustyline::CompletionType::List)
+        .build();
+    let mut editor = rustyline::Editor::<ShellHelper, rustyline::history::FileHistory>::with_config(config).ok();
+    if let Some(ed) = editor.as_mut() {
+        ed.set_helper(Some(ShellHelper));
+        let _ = ed.load_history(&history_path());
+    }
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+
+    loop {
+        let input = match editor.as_mut() {
+            Some(ed) => match ed.readline("samyama> ") {
+                Ok(l) => l,
+                // Ctrl-C clears the line and carries on; Ctrl-D ends the session.
+                Err(rustyline::error::ReadlineError::Interrupted) => continue,
+                Err(rustyline::error::ReadlineError::Eof) => break,
+                Err(e) => return Err(Box::new(e)),
+            },
+            None => {
+                eprint!("samyama> ");
+                line.clear();
+                if stdin.read_line(&mut line)? == 0 {
+                    break; // EOF
+                }
+                line.clone()
+            }
+        };
+
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(ed) = editor.as_mut() {
+            let _ = ed.add_history_entry(trimmed);
+        }
+
+        match trimmed {
+            ":quit" | ":exit" | ":q" => break,
+            ":help" | ":h" => {
+                println!("Commands:");
+                println!("  :status   — Show server status");
+                println!("  :ping     — Ping server");
+                println!("  :quit     — Exit shell");
+                println!("  <cypher>  — Execute a Cypher query");
+                println!();
+                println!("Up/down walk history, Tab completes, ctrl-a/ctrl-e/ctrl-w edit,");
+                println!("ctrl-c clears the line and ctrl-d exits.");
+            }
+            ":status" => {
+                if let Err(e) = run_status(client, format).await {
+                    eprintln!("Error: {}", e);
+                }
+            }
+            ":ping" => {
+                if let Err(e) = run_ping(client, format).await {
+                    eprintln!("Error: {}", e);
+                }
+            }
+            cypher => {
+                if let Err(e) = run_query(client, graph, cypher, false, format).await {
+                    eprintln!("Error: {}", e);
+                }
+            }
+        }
+    }
+
+    if let Some(ed) = editor.as_mut() {
+        // Best effort: a shell that cannot write history should still exit cleanly.
+        let _ = ed.save_history(&history_path());
+    }
+    println!("Bye!");
+    Ok(())
+}
+
+fn format_table_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Object(map) => {
+            // If it looks like a node/edge, show a compact representation
+            if let Some(id) = map.get("id") {
+                if let Some(labels) = map.get("labels") {
+                    return format!("({}:{})", id, labels);
+                }
+                if let Some(t) = map.get("type") {
+                    return format!("[{}:{}]", id, t);
+                }
+            }
+            serde_json::to_string(v).unwrap_or_default()
+        }
+        serde_json::Value::Array(_) => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn format_csv_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "".to_string(),
+        serde_json::Value::String(s) => {
+            if s.contains(',') || s.contains('"') || s.contains('\n') {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.clone()
+            }
+        }
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => {
+            let json = serde_json::to_string(v).unwrap_or_default();
+            format!("\"{}\"", json.replace('"', "\"\""))
+        }
+    }
+}
+
+/// Run the doctor checks and print them. Returns the process exit code.
+async fn run_doctor(
+    client: &RemoteClient,
+    url: &str,
+    data_dir: &std::path::Path,
+    format: &OutputFormat,
+) -> i32 {
+    let mut checks = doctor::local_checks(url, data_dir);
+    // The server's own version, or the error that came back instead. Both are
+    // findings; neither aborts the local checks, which is the point of running
+    // `doctor` when the server is the thing that is broken.
+    let status = client
+        .status()
+        .await
+        .map(|s| s.version)
+        .map_err(|e| e.to_string());
+    checks.extend(doctor::server_checks(status, env!("CARGO_PKG_VERSION")));
+
+    let report = doctor::report(checks);
+    match format {
+        OutputFormat::Json => {
+            match serde_json::to_string_pretty(&report) {
+                Ok(j) => println!("{j}"),
+                Err(e) => {
+                    eprintln!("{{\"error\": \"could not serialise report: {e}\"}}");
+                    return 1;
+                }
+            }
+        }
+        _ => {
+            for c in &report.checks {
+                println!("  {:<7} {:<18} {}", c.verdict.to_string(), c.name, c.detail);
+            }
+            println!(
+                "\n{} check(s): {} failed, {} warned, {} skipped",
+                report.checks.len(), report.failed, report.warned, report.skipped
+            );
+        }
+    }
+    report.exit_code()
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn the_argument_parser_is_internally_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn completions_bind_to_the_installed_binary_name() {
+        // The clap command is named "samyama" while the binary is
+        // `samyama-cli`. Generating for the command name produced
+        // `complete ... samyama`, which binds to a name nobody types: the
+        // script installs, reports success, and never fires. Assert on the
+        // name the shell will actually match against.
+        let bin = option_env!("CARGO_BIN_NAME").unwrap_or("samyama-cli");
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let mut out = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), bin, &mut out);
+            let script = String::from_utf8(out).expect("completion script is not UTF-8");
+            assert!(!script.is_empty(), "{shell} produced an empty script");
+            assert!(script.contains(bin), "{shell} script never mentions `{bin}`");
+        }
+    }
+
+    #[test]
+    fn nlq_takes_a_question_and_defaults_to_translate_only() {
+        let cli = Cli::try_parse_from(["samyama", "nlq", "Who knows Alice?"]).expect("parse");
+        match cli.command {
+            Commands::Nlq { question, execute, graph } => {
+                assert_eq!(question, "Who knows Alice?");
+                // Running generated Cypher is opt-in.
+                assert!(!execute);
+                assert_eq!(graph, "default");
+            }
+            _ => panic!("parsed as a different subcommand"),
+        }
+    }
+
+    #[test]
+    fn nlq_accepts_execute_and_graph() {
+        let cli = Cli::try_parse_from([
+            "samyama", "--format", "json", "nlq", "--execute", "--graph", "social", "top people",
+        ])
+        .expect("parse");
+        assert!(matches!(cli.format, OutputFormat::Json));
+        match cli.command {
+            Commands::Nlq { question, execute, graph } => {
+                assert_eq!(question, "top people");
+                assert!(execute);
+                assert_eq!(graph, "social");
+            }
+            _ => panic!("parsed as a different subcommand"),
+        }
+    }
+
+    #[test]
+    fn nlq_requires_a_question() {
+        assert!(Cli::try_parse_from(["samyama", "nlq"]).is_err());
+    }
+
+    #[test]
+    fn every_subcommand_is_reachable_by_name() {
+        // A subcommand that exists in the enum but is not registered would be
+        // invisible; `doctor` and `completions` are the new ones and the two
+        // this test was written for.
+        let names: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_string())
+            .collect();
+        for want in ["query", "nlq", "status", "ping", "shell", "doctor", "completions"] {
+            assert!(names.iter().any(|n| n == want), "missing subcommand `{want}` in {names:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shell_completion_tests {
+    use super::*;
+    use rustyline::completion::Completer;
+    use rustyline::history::DefaultHistory;
+
+    fn complete(line: &str) -> (usize, Vec<String>) {
+        let h = rustyline::history::MemHistory::new();
+        let ctx = rustyline::Context::new(&h);
+        let _ = std::marker::PhantomData::<DefaultHistory>;
+        ShellHelper.complete(line, line.len(), &ctx).unwrap()
+    }
+
+    #[test]
+    fn completes_a_shell_command() {
+        let (start, hits) = complete(":qu");
+        assert_eq!(start, 0);
+        assert!(hits.contains(&":quit".to_string()), "{hits:?}");
+    }
+
+    #[test]
+    fn completes_the_word_under_the_cursor_not_the_line() {
+        // The prefix must survive: offering RETURN should not propose replacing
+        // everything typed so far, which is what a start offset of 0 would mean.
+        let line = "MATCH (n) RET";
+        let (start, hits) = complete(line);
+        assert_eq!(&line[start..], "RET");
+        assert!(hits.contains(&"RETURN".to_string()), "{hits:?}");
+    }
+
+    #[test]
+    fn completion_is_case_insensitive_and_opens_after_a_paren() {
+        assert!(complete("mat").1.contains(&"MATCH".to_string()));
+        // `count(` is a candidate, so a word starting after `(` must be seen as a word.
+        let (start, hits) = complete("RETURN count(n) , col");
+        assert_eq!(start, "RETURN count(n) , ".len());
+        assert!(hits.contains(&"collect(".to_string()), "{hits:?}");
+    }
+
+    #[test]
+    fn an_empty_word_offers_nothing() {
+        // Tab on an empty prompt should not dump the whole keyword list.
+        assert!(complete("MATCH ").1.is_empty());
+    }
+}
