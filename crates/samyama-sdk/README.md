@@ -21,18 +21,14 @@ k-NN search).
 
 ## Install
 
-Not on crates.io yet. Depend on it by git:
+The 1.17.0 source has not been published from this repository yet. The
+crates.io release depends on publishing the matching engine crates first.
+During development, use the workspace path dependency:
 
 ```toml
 [dependencies]
-samyama-sdk = { git = "https://github.com/samyama-ai/samyama-graph", tag = "v1.17.0" }
-tokio = { version = "1", features = ["full"] }
-```
-
-Inside this workspace, use a path dependency:
-
-```toml
 samyama-sdk = { path = "crates/samyama-sdk" }
+tokio = { version = "1", features = ["full"] }
 ```
 
 ## Connect
@@ -159,13 +155,13 @@ a server and the other a snapshot file.
   PageRank and a vector search through `EmbeddedClient` and checks that the
   process holds no more sockets than it started with. NLQ is the exception
   by design: it sends the question to the LLM provider you configure.
-- `tests/version_consistency.rs` (at the repository root) checks that the
-  `tag` in the install line above is the current version.
+- The cross-repository version check and publishing workflows are tracked in
+  [issue #389](https://git.samyama.ai/Samyama.ai/samyama-cloud/issues/389).
 
 ## More
 
-- [`docs/SDK-API-CLI-ARCHITECTURE.md`](../../docs/SDK-API-CLI-ARCHITECTURE.md)
+- [`docs/SDK-API-CLI-ARCHITECTURE.md`](https://github.com/samyama-ai/samyama-graph/blob/main/docs/SDK-API-CLI-ARCHITECTURE.md)
   — how the SDKs, the HTTP API and the CLI fit together.
-- [`sdk/README.md`](../../sdk/README.md) — the Python and TypeScript SDKs.
+- [`README.md`](https://github.com/samyama-ai/samyama-clients/blob/main/README.md) — the other client packages.
 
 Apache-2.0.

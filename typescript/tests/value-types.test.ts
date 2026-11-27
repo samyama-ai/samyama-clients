@@ -2,7 +2,7 @@
  * Every value type arrives through the TypeScript SDK as the engine sent it
  * (API-04, #1728).
  *
- * The cases are `sdk/fixtures/value_types.json`, shared with the Python and
+ * The cases are `fixtures/value_types.json`, shared with the Python and
  * Rust suites. Two halves:
  *
  * - **Decoding**, always run: a local server answers with each fixture's exact
@@ -29,7 +29,7 @@ interface Case {
   lossy?: Record<string, string>;
 }
 
-/** From `dist/tests/`, where the compiled test runs, to `sdk/fixtures/`. */
+/** From `dist/tests/`, where the compiled test runs, to `fixtures/`. */
 const FIXTURE = new URL("../../../fixtures/value_types.json", import.meta.url);
 const SDK = "typescript";
 const ENGINE_URL = process.env.SAMYAMA_URL;

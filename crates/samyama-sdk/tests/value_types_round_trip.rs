@@ -1,7 +1,7 @@
 //! Every value type arrives through the Rust SDK as the engine sent it (API-04,
 //! #1728).
 //!
-//! The cases are `sdk/fixtures/value_types.json`, shared with the Python and
+//! The cases are `fixtures/value_types.json`, shared with the Python and
 //! TypeScript suites so all three SDKs are held to one table. Each value is
 //! read four ways, because they took different code paths:
 //!
@@ -26,7 +26,7 @@ use tokio::sync::RwLock;
 const GRAPH: &str = "default";
 
 /// The shared fixture, relative to this crate's manifest.
-const FIXTURE: &str = "../../sdk/fixtures/value_types.json";
+const FIXTURE: &str = "../../fixtures/value_types.json";
 
 /// One fixture case: a Cypher expression and the JSON it must arrive as.
 struct Case {

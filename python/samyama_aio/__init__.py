@@ -61,7 +61,7 @@ try:  # pragma: no cover - import shape differs only by build
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
         "samyama_aio needs the compiled `samyama` extension. Build it with "
-        "`maturin develop` in sdk/python."
+        "`maturin develop` in python."
     ) from exc
 
 __all__ = ["AsyncSamyamaClient", "AsyncQueryStream"]

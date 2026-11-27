@@ -1,5 +1,5 @@
 {
-  "about": "API-04 (#1728): one fixture per value type, read back through every SDK. `cypher` is an expression that produces the value; `json` is the exact JSON the engine sends for it, written compactly. Each SDK's suite returns the expression as a column of its own, inside a list, inside a map, and (when `storable`) as a node property, and compares what it decoded with `json` parsed by that SDK's own rules. `lossy` names an SDK that cannot hold the value exactly, and why; that SDK's suite checks the loss is still there, so a fix shows up as a failure to update this file. See sdk/VALUE-TYPES.md.",
+  "about": "API-04 (#1728): one fixture per value type, read back through every SDK. `cypher` is an expression that produces the value; `json` is the exact JSON the engine sends for it, written compactly. Each SDK's suite returns the expression as a column of its own, inside a list, inside a map, and (when `storable`) as a node property, and compares what it decoded with `json` parsed by that SDK's own rules. `lossy` names an SDK that cannot hold the value exactly, and why; that SDK's suite checks the loss is still there, so a fix shows up as a failure to update this file. See docs/VALUE-TYPES.md.",
   "cases": [
     {
       "name": "integer",

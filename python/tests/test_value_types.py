@@ -1,6 +1,6 @@
 """Every value type arrives through the Python SDK as the engine sent it.
 
-API-04 (#1728). The cases are ``sdk/fixtures/value_types.json``, shared with
+API-04 (#1728). The cases are ``fixtures/value_types.json``, shared with
 the Rust and TypeScript suites so all three SDKs are held to one table. Each
 value is read as a column of its own, inside a list, inside a map, and (when
 the fixture says it can be stored) as a node property.

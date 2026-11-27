@@ -1,0 +1,11 @@
+[workspace]
+members = [
+    "crates/samyama-sdk",
+    "crates/samyama-cli",
+    "crates/samyama-convert",
+    "python",
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.17.0"

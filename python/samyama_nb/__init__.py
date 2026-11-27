@@ -1,7 +1,7 @@
 """Jupyter integration for Samyama (INT-09).
 
 INT-09 asks for "Jupyter magic + a pandas/polars-native result type". Neither
-existed: no magic was registered anywhere under `sdk/`, and `QueryResult` hands
+existed: no magic was registered anywhere under the old `sdk/` tree, and `QueryResult` hands
 back a list of lists, which a notebook renders as a list of lists.
 
     %load_ext samyama_nb

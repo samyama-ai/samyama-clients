@@ -172,9 +172,9 @@ provider, so passing any of these arguments to it raises `ValueError`.
 
 - [`docs/SDK-API-CLI-ARCHITECTURE.md`](https://github.com/samyama-ai/samyama-graph/blob/main/docs/SDK-API-CLI-ARCHITECTURE.md)
   — how the SDKs, the HTTP API and the CLI fit together.
-- [`sdk/README.md`](https://github.com/samyama-ai/samyama-graph/blob/main/sdk/README.md)
+- [`README.md`](https://github.com/samyama-ai/samyama-clients/blob/main/README.md)
   — the other two SDKs (TypeScript, Rust).
-- [`samyama_mcp/README.md`](https://github.com/samyama-ai/samyama-graph/blob/main/sdk/python/samyama_mcp/README.md)
+- [`samyama_mcp/README.md`](https://github.com/samyama-ai/samyama-clients/blob/main/python/samyama_mcp/README.md)
   — the MCP server.
 
 Apache-2.0.

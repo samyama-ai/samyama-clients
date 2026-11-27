@@ -98,7 +98,7 @@ npm install && npm run build && npm test
 
 - [`docs/SDK-API-CLI-ARCHITECTURE.md`](https://github.com/samyama-ai/samyama-graph/blob/main/docs/SDK-API-CLI-ARCHITECTURE.md)
   — how the SDKs, the HTTP API and the CLI fit together.
-- [`sdk/README.md`](https://github.com/samyama-ai/samyama-graph/blob/main/sdk/README.md)
+- [`README.md`](https://github.com/samyama-ai/samyama-clients/blob/main/README.md)
   — the other two SDKs (Python, Rust).
 
 Apache-2.0.

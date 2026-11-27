@@ -6,7 +6,7 @@ reports nothing -- no signatures, no return types, no error on a call that
 cannot work. API-12 asks for Python typing, and `CH-SDK-RT` measured
 `python_ships_type_information: False` for exactly this reason.
 
-These stubs are hand-written against `sdk/python/src/lib.rs` and can drift from
+These stubs are hand-written against `python/src/lib.rs` and can drift from
 it. `tests/test_stub_matches_extension.py` compares them against the compiled
 module at test time, so a method added, renamed or re-signed in Rust without a
 stub change fails rather than silently going untyped.
