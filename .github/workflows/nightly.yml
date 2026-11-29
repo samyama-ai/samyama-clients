@@ -53,6 +53,8 @@ jobs:
 
           [patch.crates-io]
           samyama = { path = "samyama-graph" }
+          samyama-graph-algorithms = { path = "samyama-graph/crates/samyama-graph-algorithms" }
+          samyama-optimization = { path = "samyama-graph/crates/samyama-optimization" }
           TOML
 
       - name: Build and install the extension
