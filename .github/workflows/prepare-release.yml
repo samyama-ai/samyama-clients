@@ -53,7 +53,7 @@ jobs:
             echo "::error::expected a bare semantic version, got '$VERSION'"
             exit 1
           }
-          git ls-remote --exit-code --tags https://git.samyama.ai/Samyama.ai/samyama-graph.git "refs/tags/v$VERSION" >/dev/null || {
+          git ls-remote --exit-code --tags https://github.com/samyama-ai/samyama-graph.git "refs/tags/v$VERSION" >/dev/null || {
             echo "::error::engine tag v$VERSION does not exist"
             exit 1
           }

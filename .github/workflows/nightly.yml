@@ -19,8 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check out engine source from Gitea
-        run: git clone --depth=1 --branch main https://git.samyama.ai/Samyama.ai/samyama-graph.git samyama-graph
+      - uses: actions/checkout@v4
+        with:
+          repository: samyama-ai/samyama-graph
+          ref: main
+          path: samyama-graph
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
