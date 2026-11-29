@@ -1,0 +1,86 @@
+name: Prepare clients release
+
+on:
+  repository_dispatch:
+    types: [engine-released]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Engine release version without v (for example 1.18.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    name: Prepare a version-bump PR
+    if: github.event_name == 'workflow_dispatch' || vars.CLIENTS_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Select and validate the engine release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_VERSION: ${{ github.event.client_payload.version }}
+          EVENT_REPOSITORY: ${{ github.event.client_payload.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            [ "$EVENT_REPOSITORY" = "Samyama.ai/samyama-graph" ] || {
+              echo "::error::unexpected dispatch source: $EVENT_REPOSITORY"
+              exit 1
+            }
+            VERSION="$EVENT_VERSION"
+          else
+            VERSION="$INPUT_VERSION"
+          fi
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::expected a bare semantic version, got '$VERSION'"
+            exit 1
+          }
+          git ls-remote --exit-code --tags https://git.samyama.ai/Samyama.ai/samyama-graph.git "refs/tags/v$VERSION" >/dev/null || {
+            echo "::error::engine tag v$VERSION does not exist"
+            exit 1
+          }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Bump workspace, Python, npm, and exact dependency pins
+        run: |
+          set -euo pipefail
+          python3 scripts/bump-client-version.py "${{ steps.version.outputs.version }}"
+          npm version "${{ steps.version.outputs.version }}" \
+            --no-git-tag-version --allow-same-version --prefix typescript
+          python3 scripts/check-version-consistency.py
+
+      - name: Refresh the shared Rust lockfile
+        run: cargo generate-lockfile
+
+      # A PR opened with GITHUB_TOKEN may wait for approval before its checks
+      # run. RELEASE_PAT is the repo-scoped Contents + Pull requests token used
+      # by the existing release process; the fallback still creates the PR.
+      - name: Open the clients version-bump PR
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.RELEASE_PAT || secrets.GITHUB_TOKEN }}
+          commit-message: "release: v${{ steps.version.outputs.version }}"
+          branch: release/v${{ steps.version.outputs.version }}
+          title: "release: v${{ steps.version.outputs.version }}"
+          body: |
+            Bump every client package and exact engine dependency pin to `${{ steps.version.outputs.version }}`.
+
+            The matching engine tag exists. Merge only after `ci-ok` passes and the engine crates are published to crates.io. Merging this PR triggers the clients tag and release workflow; registry publishing stays gated until `CLIENTS_PUBLISH_ENABLED` is enabled.

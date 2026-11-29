@@ -28,8 +28,8 @@ Package names remain unchanged: `samyama-sdk`, `samyama-cli`, and
 
 Rust packages are members of one workspace. Python and TypeScript have their
 own toolchains under `python/` and `typescript/`. The Rust workspace pins the
-matching engine crates at 1.17.0. Until `samyama` 1.17.0 is published to
-crates.io, a sibling checkout can be used for local builds by adding this
+matching engine crates at the same version. Until the matching `samyama` crate
+is published to crates.io, a sibling checkout can be used for local builds by adding this
 temporary, uncommitted override to `Cargo.toml`:
 
 ```toml

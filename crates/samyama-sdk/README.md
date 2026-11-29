@@ -21,9 +21,8 @@ k-NN search).
 
 ## Install
 
-The 1.17.0 source has not been published from this repository yet. The
-crates.io release depends on publishing the matching engine crates first.
-During development, use the workspace path dependency:
+Use the crates.io version matching the engine release when installing. During
+development in this workspace, use the path dependency:
 
 ```toml
 [dependencies]
