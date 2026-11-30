@@ -1,0 +1,71 @@
+name: Tag clients release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "python/pyproject.toml"
+      - "typescript/package.json"
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Create the matching clients tag and release
+    if: vars.CLIENTS_RELEASE_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify all client versions and pins agree
+        run: python scripts/check-version-consistency.py
+
+      - name: Create the release tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["workspace"]["package"]["version"])
+          PY
+          )
+          if git rev-parse "v$VERSION" >/dev/null 2>&1; then
+            echo "v$VERSION already exists; nothing to do"
+            exit 0
+          fi
+          git tag "v$VERSION"
+          git push origin "v$VERSION"
+          gh release create "v$VERSION" \
+            --title "Samyama Clients v$VERSION" \
+            --generate-notes
+
+      # Releases created with GITHUB_TOKEN do not trigger other workflows, so
+      # dispatch each publisher explicitly on the immutable release tag.
+      - name: Dispatch registry publishers on the new tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["workspace"]["package"]["version"])
+          PY
+          )
+          gh workflow run publish-crate.yml --ref "v$VERSION" -f dry_run=false
+          gh workflow run publish-pypi.yml --ref "v$VERSION" -f target=pypi
+          gh workflow run publish-npm.yml --ref "v$VERSION" -f dry_run=false

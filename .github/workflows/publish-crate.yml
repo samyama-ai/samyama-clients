@@ -1,0 +1,287 @@
+name: Publish Crates to crates.io
+
+# Publishes the extracted client crates when a GitHub Release is published.
+#
+# Why `published` and not `created`: `created` also fires for drafts, so a
+# half-written release note could ship a version. `published` is the one
+# explicit "this is a release" event.
+#
+# Normal pushes and merges never reach this workflow — ci.yml validates, this
+# publishes. That separation is deliberate: not every commit is a release.
+#
+# Auth is crates.io Trusted Publishing (OIDC) — see the Publish step. There is
+# no long-lived secret to expire, which is what silently broke the workflow
+# this replaces: CRATES_IO_TOKEN went stale in April and every release from
+# then on failed on `403 Forbidden` with nobody noticing.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Package and validate every crate, upload nothing"
+        type: boolean
+        default: true
+      ref:
+        description: "Tag to build (empty: the ref this runs on). Lets a fixed workflow build a release whose own workflow cannot."
+        type: string
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+  # Dependency order, leaves first.
+  CRATES: samyama-sdk samyama-convert samyama-cli
+
+jobs:
+  publish:
+    name: Publish crates
+    # Publishing stays disabled until trusted publishers and package ownership
+    # are configured for this repository. Manual dry-runs remain available.
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    runs-on: ubuntu-24.04
+    # The engine's full test suite runs before anything is uploaded (see
+    # "Test every crate"), and CI gives that suite 45 minutes on its own.
+    timeout-minutes: 120
+
+    # No secret lives here — Trusted Publishing authenticates via OIDC, scoped
+    # to this exact repo, workflow file and environment name. The environment
+    # is kept anyway because it is what crates.io's trusted-publisher config
+    # matches against, and because it can still carry reviewer/wait-timer
+    # protection independently of ordinary CI.
+    environment: crates
+    env:
+      # Read by the tag check and by every step after it. A release is always a
+      # real upload; only a dispatch can ask for a dry run.
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+    permissions:
+      id-token: write   # crates-io-auth-action exchanges this for a 30-minute crates.io token
+      contents: read
+
+    steps:
+      # `inputs.ref` builds a tag other than the one this run sits on. A
+      # dispatch takes its WORKFLOW FILE from the ref it runs on, so a release
+      # whose tag predates a fix to this file cannot publish itself: running on
+      # the tag re-runs the broken file, and running on main is refused below
+      # as a branch. v1.11.0 was exactly that -- it failed twice on disk, the
+      # fix landed on main in #1845, and the tag could not reach it. Same input
+      # and same reason as publish-pypi.yml and publish-docker.yml (#1524).
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      # The engine crate links 412 test binaries, and this job builds them and
+      # then packages seven crates on the same disk. The hosted image ships
+      # several GB of toolchains this job never uses; reclaiming them is what
+      # buys the headroom. v1.11.0 ran out of disk here twice -- see the note
+      # on "Test every crate" -- so this is not precautionary.
+      - name: Reclaim disk the hosted image spends on toolchains we do not use
+        run: |
+          set -euo pipefail
+          df -h /home/runner | tail -1 | sed 's/^/before: /'
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/local/share/powershell \
+                      /usr/local/lib/node_modules "$AGENT_TOOLSDIRECTORY" || true
+          df -h /home/runner | tail -1 | sed 's/^/after:  /'
+
+      # The engine now ships from here, and building it needs libclang
+      # (zstd-sys). Same list as ci.yml's test job.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      # crates.io rejects a re-publish of an existing version, so the tag and
+      # all client manifests must agree before anything is uploaded.
+      - name: Verify tag matches every manifest version
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+
+          cargo metadata --no-deps --format-version 1 > /tmp/meta.json
+
+          # Select the root crate by name — cargo metadata does not promise an
+          # order, so indexing into packages[] would be a silent trap.
+          WS_VERSION=$(jq -r '.packages[] | select(.name == "samyama-sdk") | .version' /tmp/meta.json)
+          if [ -z "$WS_VERSION" ]; then
+            echo "::error::could not read the client version from cargo metadata"
+            exit 1
+          fi
+          echo "workspace version: $WS_VERSION"
+
+          # Every workspace crate inherits version.workspace, so a mismatch here
+          # means someone hand-edited one back to a literal.
+          MISMATCHED=$(jq -r --arg v "$WS_VERSION" \
+            '.packages[] | select(.version != $v) | "  \(.name) is \(.version)"' /tmp/meta.json)
+          if [ -n "$MISMATCHED" ]; then
+            echo "::error::crates out of step with the workspace version $WS_VERSION"
+            echo "$MISMATCHED"
+            exit 1
+          fi
+
+          python3 scripts/check-version-consistency.py
+
+          # The tag being released: the Release's own, or the tag a dispatch runs
+          # on (tag-release.yml dispatches this workflow, #1249). A real upload
+          # must come from a tag, so a dispatch from a branch can only dry-run.
+          if [ "$EVENT" = "release" ]; then
+            TAG=$RELEASE_TAG
+          elif [ -n "$INPUT_REF" ]; then
+            # Checked out above, so this is the source being published. It must
+            # still be a v* tag -- naming a branch here would upload whatever
+            # that branch holds, which is the thing the branch rule prevents.
+            case "$INPUT_REF" in
+              v*) TAG=$INPUT_REF ;;
+              *)  echo "::error::ref '$INPUT_REF' is not a v* tag; a real publish must name one"
+                  exit 1 ;;
+            esac
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG=$REF_NAME
+          elif [ "$DRY_RUN" = "true" ]; then
+            echo "dry run on branch $REF_NAME: no tag to check"
+            exit 0
+          else
+            echo "::error::a real publish must run on a v* tag, not the branch $REF_NAME"
+            exit 1
+          fi
+          if [ "${TAG#v}" != "$WS_VERSION" ]; then
+            echo "::error::tag $TAG does not match version $WS_VERSION"
+            exit 1
+          fi
+          echo "tag $TAG matches all manifests"
+
+      # A crate that passes CI inside the workspace can still be broken for
+      # anyone who depends on it, so each crate's own tests run before
+      # anything ships. This runs before authentication so the engine's suite
+      # does not spend the 30-minute crates.io token, and in dry-run mode too,
+      # so a validate-only dispatch still catches a real test failure.
+      #
+      # `debug = 0` is load-bearing, not a tweak. The engine crate has 412
+      # `tests/*.rs` files and cargo links each as its own binary; with full
+      # debuginfo they do not fit the runner's disk. v1.11.0 failed here twice:
+      # attempt 1 as `collect2: ld terminated with signal 7 [Bus error]` and
+      # attempt 2, saying it plainly, as `rustc-LLVM ERROR: IO failure on
+      # output stream: No space left on device`. Nothing was published either
+      # time -- the step runs before authentication, which is why a disk
+      # failure cost a retry rather than a half-published release.
+      #
+      # Dropping debuginfo shrinks those 412 binaries by roughly an order of
+      # magnitude and changes nothing about which tests run or what they
+      # assert. A panic still names the test; only the backtrace loses line
+      # numbers, and a failure here is reproduced locally anyway.
+      - name: Test every crate
+        shell: bash
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          df -h /home/runner | tail -1 | sed 's/^/disk before: /'
+          for crate in $CRATES; do
+            echo "::group::test $crate"
+            cargo test -p "$crate"
+            echo "::endgroup::"
+            # Reporting it per crate turns "it ran out of disk" into "it ran
+            # out of disk at crate N", which is what the first two attempts
+            # could not say.
+            df -h /home/runner | tail -1 | sed "s|^|disk after $crate: |"
+          done
+
+      # Packages all seven in one invocation and builds each .crate from its
+      # unpacked contents — exactly what crates.io will serve. Given several
+      # `-p`, cargo (>= 1.90) orders them itself and resolves each crate's
+      # workspace siblings from a local overlay of the ones it has just
+      # packaged, so this validates the whole chain before a single upload,
+      # without needing crate N-1 to be on the index first. It is also where a
+      # reintroduced cycle fails: cargo cannot order the list and the dependent
+      # crate's sibling will not resolve.
+      - name: Package and verify every crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=()
+          for crate in $CRATES; do ARGS+=(-p "$crate"); done
+          cargo package "${ARGS[@]}"
+
+      # Exchanges this job's GitHub OIDC identity for a 30-minute crates.io
+      # token, scoped to the crates whose trusted-publisher settings name this
+      # repo + workflow file + `crates` environment. Nothing is written to
+      # disk or logged; the action's post step revokes the token when the job
+      # ends, so nothing outlives this run either way.
+      #
+      # Only uploads happen inside the token's lifetime: the tests and the
+      # verification builds ran above. Each `cargo publish` blocks until the
+      # index confirms the upload, so seven crates is seven short waits. If that
+      # ever grows tight, re-run this step mid-job rather than widening the
+      # token lifetime — crates.io does not offer one.
+      #
+      # Each crate needs its own trusted-publisher entry on crates.io, and
+      # samyama, samyama-sdk and samyama-cli do not exist there yet. If
+      # crates.io will not accept that configuration for a name that has never
+      # been published, their first upload is a maintainer's, with an API
+      # token; every release after it runs through here.
+      - name: Authenticate with crates.io
+        id: auth
+        if: env.DRY_RUN != 'true'
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io
+        if: env.DRY_RUN != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # GitHub runs this step as `bash -e -o pipefail`, and `set -uo
+          # pipefail` does not clear `-e`. With `-e` active, the `cargo publish
+          # | tee` pipeline below aborts the whole step the moment cargo exits
+          # non-zero -- before $EXIT_CODE is read -- so the "already on
+          # crates.io" branch was unreachable and the skip it documents never
+          # happened. It went unnoticed because every failure until now was the
+          # genuine 403 (Trusted Publishing cannot create a crate), where
+          # aborting was the right outcome anyway. Turn `-e` off here; the loop
+          # inspects cargo's exit code itself and exits deliberately.
+          set +e
+
+          # --no-verify: the step above already built every one of these
+          # packages from its unpacked .crate, from this same checkout in this
+          # same job. Verifying again would rebuild the engine twice more on
+          # the token's clock and prove nothing new.
+          for crate in $CRATES; do
+            echo "::group::publish $crate"
+            TMPLOG=$(mktemp)
+            cargo publish -p "$crate" --no-verify 2>&1 | tee "$TMPLOG"
+            EXIT_CODE=${PIPESTATUS[0]}
+            OUTPUT=$(cat "$TMPLOG"); rm -f "$TMPLOG"
+
+            if [ "$EXIT_CODE" -eq 0 ]; then
+              echo "published $crate"
+            elif echo "$OUTPUT" | grep -qE "already exists|already uploaded|is already published"; then
+              # A re-run after a partial release: the earlier crates are
+              # already up, which is a no-op rather than an error.
+              echo "already on crates.io — skipping"
+            else
+              echo "::error::failed to publish $crate (exit $EXIT_CODE)"
+              echo "::endgroup::"; exit "$EXIT_CODE"
+            fi
+            echo "::endgroup::"
+          done
+
+          echo "all crates published"
+
+      - name: Dry run summary
+        if: env.DRY_RUN == 'true'
+        run: echo "DRY_RUN set — every crate tested, packaged and verified; nothing uploaded"

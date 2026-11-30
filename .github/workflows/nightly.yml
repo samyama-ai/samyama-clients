@@ -1,0 +1,91 @@
+name: Nightly Python extension
+
+on:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  python-extension:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: samyama-ai/samyama-graph
+          ref: main
+          path: samyama-graph
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clients-python-extension
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - name: Check out the matching engine source
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["workspace"]["package"]["version"])
+          PY
+          )
+          git -C samyama-graph fetch --depth=1 origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          git -C samyama-graph checkout --detach "v${VERSION}"
+          cat >> Cargo.toml <<'TOML'
+
+          [patch.crates-io]
+          samyama = { path = "samyama-graph" }
+          samyama-graph-algorithms = { path = "samyama-graph/crates/samyama-graph-algorithms" }
+          samyama-optimization = { path = "samyama-graph/crates/samyama-optimization" }
+          TOML
+
+      - name: Build and install the extension
+        working-directory: python
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet maturin pytest ipython pandas pyarrow fastmcp pyyaml
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
+
+      - name: Run tests that need the compiled extension
+        working-directory: python
+        run: |
+          .venv/bin/python -m pytest -q -rs \
+            tests/test_embedded.py tests/test_vector.py \
+            tests/test_async_client.py tests/test_notebook_magic.py \
+            tests/test_connection.py tests/test_stream.py \
+            tests/test_value_types.py
+
+      - name: Check the extension's JSON conversion types
+        working-directory: python
+        run: |
+          .venv/bin/python - <<'PY'
+          import samyama
+          client = samyama.SamyamaClient.embedded()
+          row = client.query(
+              'RETURN "txt" AS s, 7 AS i, 1.5 AS f, true AS b, null AS n, '
+              '[1, 2] AS arr, {a: 1, b: [true, null]} AS obj'
+          ).records[0]
+          got = [type(value).__name__ for value in row]
+          want = ["str", "int", "float", "bool", "NoneType", "list", "dict"]
+          assert got == want, f"{got} != {want}"
+          assert row[6] == {"a": 1, "b": [True, None]}, row[6]
+          print("ok: JSON values arrive as the documented Python types")
+          PY

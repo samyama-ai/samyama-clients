@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  rust:
+    name: Rust clients
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: samyama-ai/samyama-graph
+          ref: main
+          path: samyama-graph
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clients-rust
+
+      - name: Install engine build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - name: Check out the matching engine source for this test run
+        id: engine
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["workspace"]["package"]["version"])
+          PY
+          )
+          git -C samyama-graph fetch --depth=1 origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          git -C samyama-graph checkout --detach "v${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Use the matching engine source in CI only
+        run: |
+          cat >> Cargo.toml <<'TOML'
+
+          [patch.crates-io]
+          samyama = { path = "samyama-graph" }
+          samyama-graph-algorithms = { path = "samyama-graph/crates/samyama-graph-algorithms" }
+          samyama-optimization = { path = "samyama-graph/crates/samyama-optimization" }
+          TOML
+
+      - name: Test Rust clients
+        run: cargo test --no-fail-fast -p samyama-sdk -p samyama-convert -p samyama-cli
+
+  python:
+    name: Python SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: samyama-ai/samyama-graph
+          ref: main
+          path: samyama-graph
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clients-python
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install engine build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential cmake pkg-config libssl-dev clang libclang-dev
+
+      - name: Check out the matching engine source for this check
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["workspace"]["package"]["version"])
+          PY
+          )
+          git -C samyama-graph fetch --depth=1 origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
+          git -C samyama-graph checkout --detach "v${VERSION}"
+          cat >> Cargo.toml <<'TOML'
+
+          [patch.crates-io]
+          samyama = { path = "samyama-graph" }
+          samyama-graph-algorithms = { path = "samyama-graph/crates/samyama-graph-algorithms" }
+          samyama-optimization = { path = "samyama-graph/crates/samyama-optimization" }
+          TOML
+
+      - name: Compile the extension crate
+        run: cargo check --all-targets -p samyama-python
+
+      - name: Install Python test dependencies
+        run: python -m pip install pytest fastmcp pyyaml pyarrow pandas
+
+      - name: Run Python SDK tests that do not need the compiled extension
+        working-directory: python
+        run: |
+          PYTHONPATH=. python -m pytest -q \
+            tests/test_mcp_schema.py \
+            tests/test_mcp_generators.py \
+            tests/test_mcp_escape.py \
+            tests/test_mcp_server.py \
+            tests/test_arrow_helper.py
+
+  typescript:
+    name: TypeScript SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: typescript
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - run: npm test
+
+  version-consistency:
+    name: Client versions and engine pins
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/check-version-consistency.py
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [rust, python, typescript, version-consistency]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every required suite succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$RESULTS"
+          bad=$(printf '%s' "$RESULTS" | jq -r '
+            to_entries
+            | map(select(.value.result != "success" and .value.result != "skipped") | .key)
+            | join(" ")')
+          if [ -n "$bad" ]; then
+            echo "::error::did not succeed: $bad"
+            exit 1
+          fi
+          echo "all suites accounted for"
