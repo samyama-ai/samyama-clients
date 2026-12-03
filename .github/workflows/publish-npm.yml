@@ -36,7 +36,10 @@ jobs:
   publish:
     name: Publish to npm
     # kg-snapshots-v* data releases are Releases too; only a v* tag is an engine release.
-    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    # tag-release.yml dispatches this with dry_run=false (its GITHUB_TOKEN
+    # Release never fires `release`), so a real dispatch must pass once
+    # publishing is enabled. The version check below still requires a v* tag.
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && (inputs.dry_run || vars.CLIENTS_PUBLISH_ENABLED == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 

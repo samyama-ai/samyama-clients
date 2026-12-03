@@ -49,6 +49,7 @@ jobs:
           )
           git -C samyama-graph fetch --depth=1 origin "refs/tags/v${VERSION}:refs/tags/v${VERSION}"
           git -C samyama-graph checkout --detach "v${VERSION}"
+          echo "ENGINE_VERSION=$VERSION" >> "$GITHUB_ENV"
           cat >> Cargo.toml <<'TOML'
 
           [patch.crates-io]
@@ -64,14 +65,45 @@ jobs:
           .venv/bin/pip install --quiet maturin pytest ipython pandas pyarrow fastmcp pyyaml
           VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
 
+      # The remote half of test_value_types.py (and any other test that reads
+      # SAMYAMA_URL) needs a real server. Use the published engine image of the
+      # same version the extension was built against, so the client and the
+      # server under test are the pair a user would have.
+      - name: Start the matching engine server
+        run: |
+          set -euo pipefail
+          docker run -d --name samyama -p 8080:8080 \
+            "ghcr.io/samyama-ai/samyama-graph:${ENGINE_VERSION}"
+          for _ in $(seq 1 60); do
+            if curl -fsS http://localhost:8080/api/status >/dev/null; then
+              curl -fsS http://localhost:8080/api/status; echo
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs samyama
+          echo "::error::engine ${ENGINE_VERSION} did not become ready"
+          exit 1
+
       - name: Run tests that need the compiled extension
         working-directory: python
+        env:
+          SAMYAMA_URL: http://localhost:8080
         run: |
+          set -euo pipefail
           .venv/bin/python -m pytest -q -rs \
             tests/test_embedded.py tests/test_vector.py \
             tests/test_async_client.py tests/test_notebook_magic.py \
             tests/test_connection.py tests/test_stream.py \
-            tests/test_value_types.py
+            tests/test_value_types.py \
+            | tee /tmp/pytest.out
+          # Same rule as the engine repo's nightly: these tests exist because
+          # what they check breaks silently, so a skip is a green tick over an
+          # unrun check.
+          if grep -qE '[0-9]+ skipped' /tmp/pytest.out; then
+            echo "::error::a suite skipped; every test in this job must run"
+            exit 1
+          fi
 
       - name: Check the extension's JSON conversion types
         working-directory: python
