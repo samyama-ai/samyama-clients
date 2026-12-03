@@ -22,6 +22,10 @@ on:
   # under us (MSVC 14.51 / Visual Studio 18) with no commit from this repo.
   # A weekly build of the same matrix publishes nothing and turns that class of
   # failure into ordinary CI noise on a Tuesday instead of a blocked release.
+  #
+  # Gated on CLIENTS_PUBLISH_ENABLED like the publishers: until the matching
+  # `samyama` crate is on crates.io and the workspace Cargo.lock exists, every
+  # wheel fails to resolve, so the weekly run would only be a red Tuesday.
   schedule:
     - cron: "17 5 * * 2"
   workflow_dispatch:
@@ -45,7 +49,7 @@ jobs:
     # kg-snapshots-v* data releases are Releases too, and each one failed here.
     # Only a v* tag is an engine release. `publish` needs this job, so it is
     # skipped with it.
-    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.CLIENTS_PUBLISH_ENABLED == 'true')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -191,7 +195,7 @@ jobs:
 
   sdist:
     name: sdist
-    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && vars.CLIENTS_PUBLISH_ENABLED == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

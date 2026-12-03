@@ -38,10 +38,16 @@ jobs:
     name: Publish crates
     # Publishing stays disabled until trusted publishers and package ownership
     # are configured for this repository. Manual dry-runs remain available.
-    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    #
+    # tag-release.yml publishes by dispatching this workflow on the new tag with
+    # dry_run=false; the Release it creates uses GITHUB_TOKEN and so never fires
+    # the `release` event. A non-dry-run dispatch therefore has to be allowed
+    # once publishing is enabled, or every release silently skips this job. The
+    # tag check below still refuses a real upload from anything but a v* tag.
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v') && vars.CLIENTS_PUBLISH_ENABLED == 'true') || (github.event_name == 'workflow_dispatch' && (inputs.dry_run || vars.CLIENTS_PUBLISH_ENABLED == 'true'))
     runs-on: ubuntu-24.04
-    # The engine's full test suite runs before anything is uploaded (see
-    # "Test every crate"), and CI gives that suite 45 minutes on its own.
+    # Every client crate's tests run before anything is uploaded (see "Test
+    # every crate"), and each one compiles the engine as a dependency first.
     timeout-minutes: 120
 
     # No secret lives here — Trusted Publishing authenticates via OIDC, scoped
@@ -77,11 +83,11 @@ jobs:
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      # The engine crate links 412 test binaries, and this job builds them and
-      # then packages seven crates on the same disk. The hosted image ships
-      # several GB of toolchains this job never uses; reclaiming them is what
-      # buys the headroom. v1.11.0 ran out of disk here twice -- see the note
-      # on "Test every crate" -- so this is not precautionary.
+      # The client crates compile the engine as a dependency (RocksDB included),
+      # and this job tests and then packages three crates on the same disk. The
+      # hosted image ships several GB of toolchains this job never uses;
+      # reclaiming them buys the headroom. In the engine repo this job ran out of
+      # disk twice at v1.11.0, so this is not precautionary.
       - name: Reclaim disk the hosted image spends on toolchains we do not use
         run: |
           set -euo pipefail
@@ -91,8 +97,8 @@ jobs:
                       /usr/local/lib/node_modules "$AGENT_TOOLSDIRECTORY" || true
           df -h /home/runner | tail -1 | sed 's/^/after:  /'
 
-      # The engine now ships from here, and building it needs libclang
-      # (zstd-sys). Same list as ci.yml's test job.
+      # The engine is compiled here as a dependency, and building it needs
+      # libclang (zstd-sys). Same list as ci.yml's rust job.
       - name: Install system dependencies
         run: |
           sudo apt-get update -qq
@@ -165,20 +171,21 @@ jobs:
 
       # A crate that passes CI inside the workspace can still be broken for
       # anyone who depends on it, so each crate's own tests run before
-      # anything ships. This runs before authentication so the engine's suite
+      # anything ships. This runs before authentication so a long build
       # does not spend the 30-minute crates.io token, and in dry-run mode too,
       # so a validate-only dispatch still catches a real test failure.
       #
-      # `debug = 0` is load-bearing, not a tweak. The engine crate has 412
-      # `tests/*.rs` files and cargo links each as its own binary; with full
-      # debuginfo they do not fit the runner's disk. v1.11.0 failed here twice:
+      # `debug = 0` is load-bearing, not a tweak. It was added in the engine
+      # repo, where 412 `tests/*.rs` binaries with full debuginfo did not fit the
+      # runner's disk; the engine is still compiled here, so it stays. v1.11.0
+      # failed there twice:
       # attempt 1 as `collect2: ld terminated with signal 7 [Bus error]` and
       # attempt 2, saying it plainly, as `rustc-LLVM ERROR: IO failure on
       # output stream: No space left on device`. Nothing was published either
       # time -- the step runs before authentication, which is why a disk
       # failure cost a retry rather than a half-published release.
       #
-      # Dropping debuginfo shrinks those 412 binaries by roughly an order of
+      # Dropping debuginfo shrinks test binaries by roughly an order of
       # magnitude and changes nothing about which tests run or what they
       # assert. A panic still names the test; only the backtrace loses line
       # numbers, and a failure here is reproduced locally anyway.
@@ -200,7 +207,7 @@ jobs:
             df -h /home/runner | tail -1 | sed "s|^|disk after $crate: |"
           done
 
-      # Packages all seven in one invocation and builds each .crate from its
+      # Packages every client crate in one invocation and builds each .crate from its
       # unpacked contents — exactly what crates.io will serve. Given several
       # `-p`, cargo (>= 1.90) orders them itself and resolves each crate's
       # workspace siblings from a local overlay of the ones it has just
@@ -224,15 +231,14 @@ jobs:
       #
       # Only uploads happen inside the token's lifetime: the tests and the
       # verification builds ran above. Each `cargo publish` blocks until the
-      # index confirms the upload, so seven crates is seven short waits. If that
+      # index confirms the upload, so three crates is three short waits. If that
       # ever grows tight, re-run this step mid-job rather than widening the
       # token lifetime — crates.io does not offer one.
       #
-      # Each crate needs its own trusted-publisher entry on crates.io, and
-      # samyama, samyama-sdk and samyama-cli do not exist there yet. If
-      # crates.io will not accept that configuration for a name that has never
-      # been published, their first upload is a maintainer's, with an API
-      # token; every release after it runs through here.
+      # Each crate needs its own trusted-publisher entry on crates.io naming
+      # THIS repository; the existing entries name samyama-graph. All three
+      # names already exist on crates.io, so the entries can be added before
+      # the first release from here.
       - name: Authenticate with crates.io
         id: auth
         if: env.DRY_RUN != 'true'
