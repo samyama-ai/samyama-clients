@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "repository_dispatch" ]; then
-            [ "$EVENT_REPOSITORY" = "Samyama.ai/samyama-graph" ] || {
+            [ "$EVENT_REPOSITORY" = "samyama-ai/samyama-graph" ] || {
               echo "::error::unexpected dispatch source: $EVENT_REPOSITORY"
               exit 1
             }
