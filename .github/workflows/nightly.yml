@@ -95,7 +95,7 @@ jobs:
             tests/test_embedded.py tests/test_vector.py \
             tests/test_async_client.py tests/test_notebook_magic.py \
             tests/test_connection.py tests/test_stream.py \
-            tests/test_value_types.py \
+            tests/test_value_types.py tests/test_nlq_embedded.py \
             | tee /tmp/pytest.out
           # Same rule as the engine repo's nightly: these tests exist because
           # what they check breaks silently, so a skip is a green tick over an
