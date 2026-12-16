@@ -20,7 +20,8 @@ import pytest
 import samyama_cli
 
 SDK_PYTHON_DIR = Path(__file__).resolve().parent.parent
-REPO_ROOT = SDK_PYTHON_DIR.parent.parent
+# python/ sits at the root here; in samyama-graph it was sdk/python.
+REPO_ROOT = SDK_PYTHON_DIR.parent
 
 
 class _MockMcpHttpHandler(BaseHTTPRequestHandler):
