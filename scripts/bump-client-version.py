@@ -53,6 +53,17 @@ def main() -> None:
             raise SystemExit(f"expected {expected} exact pins in {path}, found {count}")
         file.write_text(updated)
 
+    # The MCP Registry manifest for the PyPI package names the version twice:
+    # the server's and the package's. Neither is a manifest the tools above read.
+    server = ROOT / "server.json"
+    original = server.read_text()
+    updated, count = re.subn(
+        r'(?m)^(\s*"version":\s*")[^"]+(")', rf"\g<1>{version}\2", original
+    )
+    if count != 2:
+        raise SystemExit(f"expected 2 version fields in server.json, found {count}")
+    server.write_text(updated)
+
     print(f"bumped Rust/Python manifests and exact dependency pins to {version}")
 
 

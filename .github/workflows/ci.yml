@@ -127,6 +127,7 @@ jobs:
             tests/test_mcp_generators.py \
             tests/test_mcp_escape.py \
             tests/test_mcp_server.py \
+            tests/test_samyama_mcp_launcher.py \
             tests/test_arrow_helper.py
 
   typescript:
